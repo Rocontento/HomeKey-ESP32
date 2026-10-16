@@ -13,6 +13,7 @@
 #include "WebServerManager.hpp"
 #include "RfQuietWindow.hpp"
 #include "ConfigManager.hpp"
+#include "automation/AutomationRegistry.hpp"
 #include "HomeSpan.h"
 #include "MqttManager.hpp"
 #include "NfcManager.hpp"
@@ -72,25 +73,37 @@ inline std::optional<std::string> check_pin_reassignment(uint8_t incoming_pin,
                                                          uint8_t current_pin,
                                                          const std::string& key,
                                                          int array_index,
-                                                         bool override_strapping) {
+                                                         bool override_strapping,
+                                                         uint8_t nfcReaderType) {
     if (incoming_pin == current_pin || incoming_pin == 255) return std::nullopt;
 
     GPIOAllocator::PinRole role = GPIOAllocator::PinRole::GpioOut;
     GPIOAllocator::PinConsumer consumer = GPIOAllocator::PinConsumer::Hardware;
+    GPIOAllocator::PinConsumer ignore_consumer = GPIOAllocator::PinConsumer::None;
     bool output_capable = true;
     if (key == "nfcGpioPins") {
       consumer = GPIOAllocator::PinConsumer::Nfc;
-      switch (array_index) {
-        case 0: role = GPIOAllocator::PinRole::SpiCs;   break; // SS / SDA
-        case 1: role = GPIOAllocator::PinRole::SpiSck;  break; // SCK / SCL
-        case 2: role = GPIOAllocator::PinRole::SpiMiso; break;
-        case 3: role = GPIOAllocator::PinRole::SpiMosi; break;
+      ignore_consumer = GPIOAllocator::PinConsumer::Nfc;
+      if (nfcReaderType == 2) { // ST25R3916: I2C bus
+        switch (array_index) {
+          case 0: role = GPIOAllocator::PinRole::I2cSda; break;
+          case 1: role = GPIOAllocator::PinRole::I2cScl; break;
+        }
+      } else {
+        switch (array_index) {
+          case 0: role = GPIOAllocator::PinRole::SpiCs;   break; // SS / SDA
+          case 1: role = GPIOAllocator::PinRole::SpiSck;  break; // SCK / SCL
+          case 2: role = GPIOAllocator::PinRole::SpiMiso; break;
+          case 3: role = GPIOAllocator::PinRole::SpiMosi; break;
+        }
       }
     } else if (key == "nfcIrqPin") {
       consumer = GPIOAllocator::PinConsumer::Nfc;
+      ignore_consumer = GPIOAllocator::PinConsumer::Nfc;
       role = GPIOAllocator::PinRole::NfcIrq;
     } else if (key == "nfcVenPin") {
       consumer = GPIOAllocator::PinConsumer::Nfc;
+      ignore_consumer = GPIOAllocator::PinConsumer::Nfc;
       role = GPIOAllocator::PinRole::NfcVen;
     } else if (key == "ethSpiConfig") {
       consumer = GPIOAllocator::PinConsumer::Eth;
@@ -127,7 +140,7 @@ inline std::optional<std::string> check_pin_reassignment(uint8_t incoming_pin,
     auto verdict = GPIOAllocator::instance().validate(
         gpio_num_t(incoming_pin),
         output_capable ? GPIO_MODE_OUTPUT : GPIO_MODE_INPUT,
-        role, consumer);
+        role, consumer, ignore_consumer);
     if (verdict) return std::nullopt;
     return std::string(GPIOAllocator::error_str(verdict.error())) +
            " (currently held by: " +
@@ -275,11 +288,11 @@ void WebServerManager::begin() {
     const auto& httpsCerts = m_configManager.getHttpsCertsConfig();
     if (!httpsCerts.serverCert.empty() && !httpsCerts.privateKey.empty()) {
       ssl_config.servercert = reinterpret_cast<const uint8_t *>(httpsCerts.serverCert.c_str());
-      ssl_config.servercert_len = httpsCerts.serverCert.length() + 1;
+      ssl_config.servercert_len = httpsCerts.serverCert.length();
       ssl_config.prvtkey_pem = reinterpret_cast<const uint8_t *>(httpsCerts.privateKey.c_str());
-      ssl_config.prvtkey_len = httpsCerts.privateKey.length() + 1;
+      ssl_config.prvtkey_len = httpsCerts.privateKey.length();
       if (!httpsCerts.caCert.empty()) {
-        ssl_config.cacert_len = httpsCerts.caCert.length() + 1;
+        ssl_config.cacert_len = httpsCerts.caCert.length();
         ssl_config.cacert_pem = reinterpret_cast<const uint8_t *>(httpsCerts.caCert.c_str());
       }
       ESP_LOGI(TAG, "Loaded user HTTPS certificates (%d bytes cert, %d bytes key)",
@@ -299,10 +312,10 @@ void WebServerManager::begin() {
       return;
     }
   }
-  // Deep enough to hold one tap's worth of log lines while the WebSocket
+  // Deep enough to hold a few taps' worth of log lines while the WebSocket
   // sender is parked for an RF quiet window (see RfQuietWindow): a DEBUG-level
   // tap emits roughly fifteen, and the queue stores pointers, not payloads.
-  m_wsQueue = xQueueCreate(64, sizeof(WsFrame *));
+  m_wsQueue = xQueueCreate(128, sizeof(WsFrame *));
   if (!m_wsQueue) {
     ESP_LOGE(TAG, "Failed to create WebSocket queue");
     httpd_stop(m_server);
@@ -486,6 +499,7 @@ void WebServerManager::setupRoutes() {
       {"/config/clear", HTTP_POST, handleClearConfig, this},
       {"/config/save", HTTP_POST, handleSaveConfig, this},
       {"/eth_get_config", HTTP_GET, handleGetEthConfig, this},
+      {"/automation/schema", HTTP_GET, handleAutomationSchema, this},
       {"/nfc_get_presets", HTTP_GET, handleGetNfcPresets, this},
 
       // Action endpoints
@@ -763,6 +777,9 @@ esp_err_t WebServerManager::handleGetConfig(httpd_req_t *req) {
   } else if (type == "actions"){
     std::string s = instance->m_configManager.serializeToJson<espConfig::actions_config_t>();
     dataGuard.reset(cJSON_Parse(s.c_str()));
+  } else if (type == "automation"){
+    std::string s = instance->m_configManager.serializeToJson<espConfig::automation_config_t>();
+    dataGuard.reset(cJSON_Parse(s.c_str()));
   } else if (type == "hkinfo") {
     const auto readerData = instance->m_readerDataManager.snapshot();
     JsonGuard hkInfo(cJSON_CreateObject());
@@ -796,6 +813,67 @@ esp_err_t WebServerManager::handleGetConfig(httpd_req_t *req) {
       .toStringUnformatted();
   
   httpd_resp_send(req, response.c_str(), HTTPD_RESP_USE_STRLEN);
+  return ESP_OK;
+}
+
+static void addParamDescArray(JsonBuilder& obj, const char* key,
+                              const automation::ParamDesc* params, size_t count) {
+  obj.withArray(key, [&](JsonBuilder& arr) {
+    for (size_t i = 0; i < count; ++i) {
+      JsonBuilder p = JsonBuilder::object();
+      p.addString("name", params[i].name);
+      switch (params[i].kind) {
+        case automation::ParamDesc::Kind::String: p.addString("kind", "string"); break;
+        case automation::ParamDesc::Kind::Number: p.addString("kind", "number"); break;
+        case automation::ParamDesc::Kind::Bool:   p.addString("kind", "bool"); break;
+        case automation::ParamDesc::Kind::Select: p.addString("kind", "select"); break;
+      }
+      if (params[i].showIfParam) {
+        p.addString("showIfParam", params[i].showIfParam);
+        p.addString("showIfValue", params[i].showIfValue);
+      }
+      if (params[i].options) {
+        p.withArray("options", [&](JsonBuilder& opts) {
+          for (const char* const* o = params[i].options; *o; ++o) {
+            opts.addItemToArray(JsonGuard(cJSON_CreateString(*o)));
+          }
+        });
+      }
+      arr.addItemToArray(std::move(p).release());
+    }
+  });
+}
+
+template <typename Units>
+static JsonBuilder unitsToArray(const Units& units) {
+  JsonBuilder arr = JsonBuilder::array();
+  for (const auto& u : units) {
+    JsonBuilder unit = JsonBuilder::object();
+    unit.addString("type", u.type);
+    unit.addString("label", u.label);
+    addParamDescArray(unit, "params", u.params, u.paramCount);
+    arr.addItemToArray(std::move(unit).release());
+  }
+  return arr;
+}
+
+esp_err_t WebServerManager::handleAutomationSchema(httpd_req_t *req) {
+  WebServerManager *instance = getInstance(req);
+  if(!instance->basicAuth(req)){
+    return sendAuthFailure(req);
+  }
+
+  JsonBuilder data = JsonBuilder::object();
+  data.addItem("triggers", unitsToArray(automation::kTriggers).release());
+  data.addItem("conditions", unitsToArray(automation::kConditions).release());
+  data.addItem("actions", unitsToArray(automation::kActions).release());
+
+  httpd_resp_set_type(req, "application/json");
+  JsonBuilder response = JsonBuilder::object();
+  response.addBool("success", true);
+  response.addItem("data", std::move(data).release());
+  std::string resp = response.toStringUnformatted();
+  httpd_resp_send(req, resp.c_str(), HTTPD_RESP_USE_STRLEN);
   return ESP_OK;
 }
 
@@ -936,7 +1014,7 @@ esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
     return sendJsonError(req, "Missing 'type' parameter");
   }
 
-  const size_t max_content_size = 2048;
+  const size_t max_content_size = std::string_view(type_param) == "automation" ? 8192 : 2048;
   if (req->content_len >= max_content_size) {
     return sendJsonError(req, "Request body too large", "413 Payload Too Large");
   }
@@ -965,6 +1043,9 @@ esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
     configSchema.reset(cJSON_Parse(s.c_str()));
   } else if (type == "actions") {
     std::string s = instance->m_configManager.serializeToJson<espConfig::actions_config_t>();
+    configSchema.reset(cJSON_Parse(s.c_str()));
+  } else if (type == "automation") {
+    std::string s = instance->m_configManager.serializeToJson<espConfig::automation_config_t>();
     configSchema.reset(cJSON_Parse(s.c_str()));
   } else {
     return sendJsonError(req, "Invalid 'type' parameter");
@@ -1051,6 +1132,15 @@ esp_err_t WebServerManager::handleSaveConfig(httpd_req_t *req) {
     result = instance->m_configManager.updateFromJson<espConfig::actions_config_t>(data_str);
     if (!result.empty()) {
       success = instance->m_configManager.saveConfig<espConfig::actions_config_t>();
+    }
+  } else if (type == "automation") {
+    result = instance->m_configManager.updateFromJson<espConfig::automation_config_t>(data_str);
+    if (!result.empty()) {
+      success = instance->m_configManager.saveConfig<espConfig::automation_config_t>();
+      EventValueChanged s{.name = "rules"};
+      std::vector<uint8_t> d;
+      alpaca::serialize(s, d);
+      AppEventLoop::publish(HW_EVENT, HW_CONFIG_CHANGED, d.data(), d.size());
     }
   }
 
@@ -1166,7 +1256,6 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
         it = it->next;
         continue;
       }
-
       // Reject anything outside uint8_t range BEFORE truncating, so a value
       // like 256 can't wrap to a valid-looking pin (0) and slip past both
       // the GPIO-validity check and the ownership check below.
@@ -1188,12 +1277,30 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
         return false;
       }
 
+      if (nfcReaderPins && effectiveReaderType == 1) {
+        cJSON *gpioPinsItem = cJSON_GetObjectItem(obj, "nfcGpioPins");
+        if (gpioPinsItem && cJSON_IsArray(gpioPinsItem)) {
+          bool dup = false;
+          cJSON *gp = NULL;
+          cJSON_ArrayForEach(gp, gpioPinsItem) {
+            if (cJSON_IsNumber(gp) && gp->valueint >= 0 && gp->valueint <= 255 &&
+                static_cast<uint8_t>(gp->valueint) == incomingPin) { dup = true; break; }
+          }
+          if (dup) {
+            std::string msg = std::to_string(incomingPin) + " for \"" + keyStr +
+                              "\" duplicates a pin in \"nfcGpioPins\".";
+            sendJsonError(req, msg);
+            return false;
+          }
+        }
+      }
+
       const uint8_t currentPin   = (cJSON_IsNumber(existingValue) &&
                                     existingValue->valueint >= 0 &&
                                     existingValue->valueint <= 255)
                                         ? static_cast<uint8_t>(existingValue->valueint)
                                         : uint8_t{255};
-      if (auto error = check_pin_reassignment(incomingPin, currentPin, keyStr, -1, overrideStrapping)) {
+      if (auto error = check_pin_reassignment(incomingPin, currentPin, keyStr, -1, overrideStrapping, effectiveReaderType)) {
         std::string msg = std::to_string(incomingPin) + " for \"" + keyStr + "\" " + *error + ".";
         sendJsonError(req, msg);
         return false;
@@ -1205,6 +1312,8 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
         return false;
     } else if ((str_ends_with(keyStr.c_str(), "Pins") || str_ends_with(keyStr.c_str(), "SpiConfig")) && cJSON_IsArray(incomingValue)){
       cJSON *currentArr = cJSON_GetObjectItem(currentData, keyStr.c_str());
+      std::array<bool, 256> seenPins{};
+      bool checkDuplicates = keyStr == "nfcGpioPins";
       cJSON *el = NULL;
       int idx = 0;
       cJSON_ArrayForEach(el, incomingValue) {
@@ -1221,13 +1330,23 @@ bool WebServerManager::validateRequest(httpd_req_t *req, cJSON *currentData, cJS
           }
           const uint8_t elPin = static_cast<uint8_t>(el->valueint);
 
+          if (checkDuplicates) {
+            if (elPin != 255 && seenPins[elPin]) {
+              std::string msg = std::to_string(elPin) +
+                                " is assigned more than once in \"" + keyStr + "\".";
+              sendJsonError(req, msg);
+              return false;
+            }
+            seenPins[elPin] = true;
+          }
+
           uint8_t currentPin = 255;
           if (currentArr && cJSON_IsArray(currentArr)) {
             cJSON *ce = cJSON_GetArrayItem(currentArr, idx);
             if (ce && cJSON_IsNumber(ce) && ce->valueint >= 0 && ce->valueint <= 255)
               currentPin = static_cast<uint8_t>(ce->valueint);
           }
-          if (auto error = check_pin_reassignment(elPin, currentPin, keyStr, idx, overrideStrapping)) {
+          if (auto error = check_pin_reassignment(elPin, currentPin, keyStr, idx, overrideStrapping, effectiveReaderType)) {
             std::string msg = std::to_string(elPin) + " for \"" + keyStr + "\" " + *error + ".";
             sendJsonError(req, msg);
             return false;
@@ -1283,6 +1402,7 @@ esp_err_t WebServerManager::handleClearConfig(httpd_req_t *req) {
   if (type == "mqtt")        success = instance->m_configManager.deleteConfig<espConfig::mqttConfig_t>();
   else if (type == "misc")   success = instance->m_configManager.deleteConfig<espConfig::misc_config_t>();
   else if (type == "actions")success = instance->m_configManager.deleteConfig<espConfig::actions_config_t>();
+  else if (type == "automation") success = instance->m_configManager.deleteConfig<espConfig::automation_config_t>();
 
   if (success) {
     httpd_resp_send(req, "Cleared! Rebooting...", HTTPD_RESP_USE_STRLEN);
@@ -1993,7 +2113,8 @@ void WebServerManager::addWebSocketClient(int fd) {
       m_wsClients.begin(), m_wsClients.end(),
       [fd](const std::unique_ptr<WsClient> &c) { return c->fd == fd; });
   if (it == m_wsClients.end()) {
-    m_wsClients.emplace_back(std::make_unique<WsClient>(fd));
+    m_wsClients.emplace_back(std::make_unique<WsClient>(
+        fd, m_wsClientGeneration.load(std::memory_order_relaxed)));
   }
 }
 
@@ -2011,6 +2132,7 @@ void WebServerManager::removeWebSocketClient(int fd) {
       remaining = m_wsClients.size();
       stopTimer = m_wsClients.empty();
       removed = true;
+      m_wsClientGeneration.fetch_add(1, std::memory_order_relaxed);
     }
   }
   if (removed) {
@@ -2062,6 +2184,21 @@ void WebServerManager::broadcastWs(const uint8_t *payload, size_t len,
 void WebServerManager::queue_ws_frame(int fd, const uint8_t *payload,
                                       size_t len, httpd_ws_type_t type,
                                       const std::shared_ptr<std::vector<uint8_t>>& shared) {
+  uint32_t generation = 0;
+  bool known = false;
+  {
+    std::scoped_lock lock(m_wsClientsMutex);
+    auto it = std::find_if(
+        m_wsClients.begin(), m_wsClients.end(),
+        [fd](const std::unique_ptr<WsClient> &c) { return c->fd == fd; });
+    if (it != m_wsClients.end()) {
+      generation = (*it)->generation;
+      known = true;
+    }
+  }
+  if (!known)
+    return; // client already gone; nothing to deliver to
+
   WsFrame *frame = new WsFrame;
   if (!frame)
     return;
@@ -2069,6 +2206,7 @@ void WebServerManager::queue_ws_frame(int fd, const uint8_t *payload,
   frame->fd = fd;
   frame->type = type;
   frame->len = len;
+  frame->generation = generation;
   if (len <= WsFrame::INLINE_SIZE) {
     memcpy(frame->inlinePayload, payload, len);
     frame->payload = frame->inlinePayload;
@@ -2119,7 +2257,6 @@ void WebServerManager::ws_send_task(void *arg) {
       // delays this by at most RfQuietWindow::kMaxWindowMs.
       RfQuietWindow::waitWhileActive();
 
-      int target_fd = -1;
       {
         std::scoped_lock<std::mutex> lock(instance->m_wsClientsMutex);
         auto it = std::find_if(
@@ -2127,29 +2264,31 @@ void WebServerManager::ws_send_task(void *arg) {
             [fd = frame->fd](const std::unique_ptr<WsClient> &c) {
               return c->fd == fd;
             });
-        if (it != instance->m_wsClients.end())
-          target_fd = frame->fd;
+        if (it == instance->m_wsClients.end() ||
+            (*it)->generation != frame->generation)
+          continue;
       }
 
-      if (target_fd != -1) {
-        httpd_ws_frame_t ws_pkt = {};
-        ws_pkt.final = true;
-        ws_pkt.fragmented = false;
-        ws_pkt.type = frame->type;
-        ws_pkt.len = frame->len;
-        ws_pkt.payload = const_cast<uint8_t*>(frame->payload);
+      httpd_ws_frame_t ws_pkt = {};
+      ws_pkt.final = true;
+      ws_pkt.fragmented = false;
+      ws_pkt.type = frame->type;
+      ws_pkt.len = frame->len;
+      ws_pkt.payload = const_cast<uint8_t*>(frame->payload);
 
-        esp_err_t send_ret = httpd_ws_send_frame_async(instance->m_server, target_fd, &ws_pkt);
-        if (send_ret != ESP_OK) {
-          const char *err = esp_err_to_name(send_ret);
-          bool is_err =
-              (err && (strstr(err, "masked") || strstr(err, "MASKED"))) ||
-              send_ret == ESP_FAIL;
-          if (is_err || send_ret == ESP_ERR_INVALID_STATE ||
-              send_ret == ESP_ERR_INVALID_ARG) {
-            instance->removeWebSocketClient(frame->fd);
-          }
-        }
+      esp_err_t send_ret =
+          httpd_ws_send_data(instance->m_server, frame->fd, &ws_pkt);
+      bool remove = false;
+      if (send_ret != ESP_OK) {
+        const char *err = esp_err_to_name(send_ret);
+        bool is_err =
+            (err && (strstr(err, "masked") || strstr(err, "MASKED"))) ||
+            send_ret == ESP_FAIL;
+        remove = is_err || send_ret == ESP_ERR_INVALID_STATE ||
+                 send_ret == ESP_ERR_INVALID_ARG;
+      }
+      if (remove) {
+        instance->removeWebSocketClient(frame->fd);
       }
     } while (xQueueReceive(instance->m_wsQueue, &raw_frame, 0) == pdPASS &&
              raw_frame != nullptr && raw_frame->fd != -1);
